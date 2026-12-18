@@ -1,5 +1,9 @@
 # credproxy — AGENTS.md
 
+## Workflow
+
+All changes go through a PR, even small ones -- never push directly to `main`. See CONTRIBUTING.md. No branch protection enforces this technically; it's a team convention. (Learned the hard way 2026-11-05: the Bitwarden provider work was pushed straight to main before this was documented anywhere.)
+
 ## Project State
 
 v2 core implementation complete and live-tested. Tagged v0.1.0:
@@ -27,8 +31,19 @@ v2 core implementation complete and live-tested. Tagged v0.1.0:
 - `--version` flag driven by `runtime/debug.ReadBuildInfo()` — tagged `go install` builds report the tag, local builds report a pseudo-version (`vX.Y.Z-0.<ts>-<sha>`, `+dirty` when applicable). No hardcoded version constant anywhere; cutting a new release is just tagging on a clean tree.
 - Docs split: README.md is the simple entrypoint (what/why/quickstart/anti-patterns); ADVANCED.md holds internals + full configuration reference. User-facing doc changes to advanced features go in ADVANCED.md, not README.
 - Named sentinels: `CREDPROXY_TOKEN:<name>` selects `[hosts."<host>".credentials].<name>`; names are `[A-Za-z0-9_-]+`, validated at startup by `Config.Validate()`. On a host with named credentials, an unmatched `:suffix` fails closed with a 502. On a host without named credentials, the suffix is literal text after the default credential (keeps Basic auth `TOKEN:x-oauth-basic` working); with no default credential either, the request fails closed.
-- Credential cache keyed by `op://` URI (not host): `cache_ttl` (default `5m`, a duration, or `session` stored as a zero-time expiry). `--prefetch` resolves every configured host credential sequentially at startup and exits on the first failure.
+- Credential cache keyed by `op://` URI (not host): `cache_ttl` (default `5m`, a duration, or `session` stored as a zero-time expiry). `--prefetch` resolves every configured credential — hosts and `[databases.*]` — sequentially at startup and exits on the first failure (opt-in fail-fast / config sanity check; prefetched database credentials also suppress the lazy first-connection prompt when `cache_ttl = "session"`).
 - `op` provider runs with proxy and custom CA env vars (`HTTPS_PROXY`, `SSL_CERT_FILE`, etc.) stripped, so it does not route through credproxy or a stale trust bundle. Trade-off: `op` cannot use a corporate TLS-inspecting proxy that needs a custom root.
+- Bitwarden provider (`bw://`): `internal/providers/bitwarden.go`. Two URI shapes -- `bw://<object>/<item>` maps
+  directly onto `bw get <object> <item>` for object in {password, username, uri, totp, notes} (so `totp` reuses
+  the CLI's own live-code computation rather than reimplementing TOTP from a stored seed); `bw://item/<item>/<field>`
+  fetches `bw get item <item>` as JSON for a custom field, which has no dedicated `get` verb. Unlike `op`, `bw` has
+  no passwordless unlock path (no OS biometric/keychain integration, no service-account token) -- Resolve requires
+  `BW_SESSION` already present in the environment before wrap startup and fails fast if it is absent, rather than
+  auto-unlocking (which would mean holding the master password). Shares `stripProxyEnv` with the `op` provider; does
+  NOT rename argv[0] (no 1Password-style client-identity concept for `bw` to react to).
+- `[env]`/`[databases.*]` URI resolution (`resolveURIs` in `internal/config/config.go`) checks a `credentialURISchemes`
+  allowlist (`op://`, `bw://`), not "any value shaped like a URI": an ordinary config value like
+  `CALDAV_URL = "https://dav.example.com"` must pass through untouched rather than fail as an unresolvable credential.
 - DB credential isolation: `[databases.*]` config entries start embedded
   auth-split relays at wrap time (in-process, no external binaries or
   containers); child gets a localhost-only URL with a random per-session
@@ -36,6 +51,14 @@ v2 core implementation complete and live-tested. Tagged v0.1.0:
   never on disk. `internal/dbrelay/` + `internal/dbproxy/{pg,mysql}/`.
   Handshakes are hand-rolled on documented framing (pg: pgproto-free, scram
   via xdg-go/scram; mysql: native + caching_sha2 incl. full-auth RSA).
+  Database credentials resolve LAZILY at first backend connection (2026-12-04,
+  issue syjzgw): no 1Password approval at wrap startup for unused databases;
+  one approval per entry, cached per session (URI-keyed cache, cache_ttl
+  applies), failures retried by the next connection. Resolution happens only
+  after the child authenticates with the session password, so unauthenticated
+  relay dials never trigger provider prompts. Tradeoff: a bad DB `op://` URI
+  now fails the child's first query (sanitized `upstream connection failed`)
+  instead of failing wrap startup.
 
 ## Remaining Work
 
@@ -75,11 +98,15 @@ v2 core implementation complete and live-tested. Tagged v0.1.0:
   only write `ca.pem`.
 
 - First `op read` call can cause TLS handshake timeout if 1Password auth prompt takes >30s. The credential caches after first resolution, so subsequent requests work.
+- Bitwarden sessions do not auto-renew: if the vault auto-locks mid-wrap (idle timeout or org policy), every
+  subsequent `bw://` resolution fails until the vault is unlocked again and the session is restarted with a fresh
+  `BW_SESSION`. There is no re-unlock path analogous to 1Password's biometric/service-account flow by design (see
+  Project State) -- adding one would mean credproxy holding the Bitwarden master password to call `bw unlock` itself.
 - 1Password biometric prompt shows "tmux" (not "credproxy-op") when running inside tmux — 1Password reads the controlling terminal, not argv[0]
 - Hosts with named credentials can't use a fixed Basic-auth password suffix (`TOKEN:x-oauth-basic`): the unmatched suffix fails closed. Fixed-password hosts must not configure named credentials.
 - Percent-encoded colons (`CREDPROXY_TOKEN%3Aname`) are not matched as named sentinels; the default credential is substituted and `%3Aname` passes through. Clients that URL-encode query/form values hit this.
 - Resolved values are inserted raw (no URL encoding); secrets with reserved characters corrupt query strings and form bodies.
-- `--prefetch` resolves every host in the merged config, including hosts unused by this run; `[env]` resolution bypasses the credential cache, so a secret used in both is read twice.
+- `--prefetch` resolves every configured credential in the merged config, including hosts and databases unused by this run; `[env]` resolution bypasses the credential cache, so a secret used in both is read twice.
 - Logs go to `~/.config/credproxy/credproxy.log`, not stderr (avoids TUI ghosting)
 
 ## How to Build & Test
@@ -97,7 +124,7 @@ go install ./cmd/credproxy/  # install to ~/go/bin/credproxy
 - `internal/config/` — Host-keyed config with cascading merge. Merge is exactly two layers: global + the single NEAREST `.credproxy.toml` walking up from cwd (no directory-chain cascade). `[env]` merges per-key; `[hosts.*]` and `[databases.*]` entries are whole-entry replacement (nearer scope wins the entire entry, fields never mix — enforced by validation requiring all fields)
 - `internal/resolver/` — Sentinel and named-sentinel matching in headers (incl. base64 Basic auth) and query strings; URI-keyed credential cache and prefetch
 - `internal/mitm/` — MITM proxy for configured hosts, plain tunnel for unconfigured hosts, forward-proxy for absolute-URI requests
-- `internal/providers/` — 1Password CLI provider (op read)
+- `internal/providers/` — 1Password (`op read`) and Bitwarden (`bw get`) CLI providers
 - `internal/dbrelay/` — Session relay lifecycle and child env computation
 - `internal/dbproxy/` — Embedded auth-split relay: shared byte pipe, Postgres and MySQL handshakes
 - `internal/ca/` — Self-signed CA + per-host leaf cert minting
